@@ -11,9 +11,21 @@ its quality control. Only those are computed; everything else is skipped.
 Usage:
     python apply_model.py MODEL.pkl INPUT_FOLDER OUTPUT.csv
     python apply_model.py MODEL.pkl INPUT_FOLDER OUTPUT.csv --workers 4
+    python apply_model.py MODEL.pkl INPUT_FOLDER OUTPUT.csv --ignore depth valid
+    python apply_model.py MODEL.pkl INPUT_FOLDER OUTPUT.csv --every 10
 
-Input: every .mat file in INPUT_FOLDER and its subfolders, in the sonar2mat
-or kmall2mat layout (see pings.py). Labels are not needed.
+Input: every .mat file in INPUT_FOLDER and its subfolders, either sonar2mat
+files or compact files made by kmwcd2mat.py (see pings.py). Labels are not
+needed.
+
+Quality rules that --ignore can skip (all are applied by default):
+    depth   seafloor shallower than the model was trained for
+    valid   too little real data in the window above the seafloor
+    bottom  too few seafloor detections
+    floor   window mostly at the lowest recorded value
+    stage3  background removal not possible
+Skipping a rule lets the model judge pings unlike the ones it was trained
+on, to test how it does on them.
 
 Columns of the output file (one row per judged ping):
     file   name of the .mat file
@@ -50,6 +62,7 @@ import pings
 
 VERSION = "1.0.0"
 N = features.N_FEATURES
+BLOCK = 40  # pings per block of work
 
 
 # ---------------------------------------------------------------------------
@@ -124,60 +137,56 @@ def describe(P, want, need2, need3):
 # One file
 # ---------------------------------------------------------------------------
 
-def process_file(args):
-    """Computes what the model needs for every ping in one file.
+def process_pings(args):
+    """Computes what the model needs for some pings of one file.
 
     Returns a dict with the ping table (file, ping, lat, lon and the quality
     measures) and the features [ping, 324], or an error message.
     """
-    path, mode, want, need2, need3, opt = args
+    path, which, mode, want, need2, need3, opt = args
     warnings.filterwarnings("ignore", category=RuntimeWarning)  # empty rows are expected
     try:
         d = pings.read_file(path)
     except Exception as e:
         return dict(file=path.name, error=str(e))
-    amp_all, X_all, Y_all = d["amplitude"], d["X"], d["Y"]
-    n_p = amp_all.shape[2]
-    if not (X_all.shape == Y_all.shape == amp_all.shape) or d["pingNumber"].size != n_p:
-        return dict(file=path.name, error="array sizes do not match")
+    which = [c for c in which if c < d["n_pings"]]
+    n_p = len(which)
 
     h_grid = np.linspace(0, opt["height_m"], opt["n_heights"])
     F = np.zeros((n_p, 3 * N), np.float32)
     q = {k: np.full(n_p, np.nan) for k in ("depth", "bottom_frac", "floor_frac_win_raw", "valid_frac_win")}
     q["stage3_ok"] = np.ones(n_p, bool)
 
-    for c in range(n_p):
-        amp = amp_all[:, :, c].astype(float)
-        X = np.asarray(X_all[:, :, c], float)
-        Y = np.asarray(Y_all[:, :, c], float)
+    for i, c in enumerate(which):
+        amp, X, Y, dry = pings.get_ping(d, c)
         if opt["nodata"] is not None:
             amp[amp <= opt["nodata"]] = np.nan
-        bottom, q["bottom_frac"][c] = pings.bottom_row(d["DRy"], c, amp.shape[1])
+        bottom, q["bottom_frac"][i] = pings.bottom_row(dry)
         depth = np.abs(bottom[np.isfinite(bottom)])
         if depth.size:
-            q["depth"][c] = np.median(depth)
+            q["depth"][i] = np.median(depth)
         h_vert = np.abs(bottom)[None, :] - np.abs(Y)
         in_win = (h_vert >= 0) & (h_vert <= opt["height_m"]) & np.isfinite(amp)
         if in_win.any():
-            q["floor_frac_win_raw"][c] = np.mean(amp[in_win] <= opt["floor"])
+            q["floor_frac_win_raw"][i] = np.mean(amp[in_win] <= opt["floor"])
 
         if want[0].any():
-            F[c, :N] = features.compute_features(amp, want[0])
+            F[i, :N] = features.compute_features(amp, want[0])
         if need2:
             Ih = pings.remap_ping(amp, X, Y, bottom, h_grid, mode, opt["max_gap"], opt["margin"], opt["min_valid"])
-            q["valid_frac_win"][c] = np.mean(np.isfinite(Ih))
+            q["valid_frac_win"][i] = np.mean(np.isfinite(Ih))
             if want[1].any():
-                F[c, N:2 * N] = features.compute_features(Ih, want[1])
+                F[i, N:2 * N] = features.compute_features(Ih, want[1])
             if need3:
                 Iz, ok = pings.detrend_and_scale(Ih, opt["detrend"], opt["mad_min"])
-                q["stage3_ok"][c] = ok
+                q["stage3_ok"][i] = ok
                 if want[2].any():
-                    F[c, 2 * N:] = features.compute_features(Iz, want[2])
+                    F[i, 2 * N:] = features.compute_features(Iz, want[2])
 
-    lat = d.get("Lat", np.full(n_p, np.nan))
-    lon = d.get("Lon", np.full(n_p, np.nan))
-    info = pd.DataFrame(dict(file=path.name, ping=d["pingNumber"], lat=lat if lat.size == n_p else np.nan,
-                             lon=lon if lon.size == n_p else np.nan, **q))
+    n_all = d["n_pings"]
+    lat = d["Lat"][which] if "Lat" in d and d["Lat"].size == n_all else np.full(n_p, np.nan)
+    lon = d["Lon"][which] if "Lon" in d and d["Lon"].size == n_all else np.full(n_p, np.nan)
+    info = pd.DataFrame(dict(file=path.name, ping=d["pingNumber"][which], lat=lat, lon=lon, **q))
     return dict(file=path.name, error="", info=info, F=F)
 
 
@@ -191,17 +200,23 @@ def worker_start():
 # Quality control and scoring
 # ---------------------------------------------------------------------------
 
-def passes_qc(info, qc, need2, need3):
-    """Returns True for pings that pass the model's quality control."""
-    bad = (info.bottom_frac < qc["min_bottom_frac"]) | info.bottom_frac.isna()
-    bad |= info.floor_frac_win_raw > qc["max_floor_frac_win"]
+RULES = {"depth": "seafloor shallower than the model was trained for",
+         "valid": "too little real data in the window above the seafloor",
+         "bottom": "too few seafloor detections",
+         "floor": "window mostly at the lowest recorded value",
+         "stage3": "background removal not possible"}
+
+
+def quality_rules(info, qc, need2, need3):
+    """Returns, for each quality rule of the model, True for the pings that fail it."""
+    fail = {"depth": (info.depth < qc["min_depth_m"]).values if qc["min_depth_m"] > 0 else np.zeros(len(info), bool),
+            "bottom": ((info.bottom_frac < qc["min_bottom_frac"]) | info.bottom_frac.isna()).values,
+            "floor": (info.floor_frac_win_raw > qc["max_floor_frac_win"]).values}
     if need2 and qc["min_valid_frac_win"] > 0:
-        bad |= (info.valid_frac_win < qc["min_valid_frac_win"]) | info.valid_frac_win.isna()
+        fail["valid"] = ((info.valid_frac_win < qc["min_valid_frac_win"]) | info.valid_frac_win.isna()).values
     if need3 and qc["require_stage3"]:
-        bad |= ~info.stage3_ok
-    if qc["min_depth_m"] > 0:
-        bad |= info.depth < qc["min_depth_m"]
-    return ~bad.values
+        fail["stage3"] = ~info.stage3_ok.values
+    return fail
 
 
 def neighbor_matrix(lat, lon, radius):
@@ -245,8 +260,12 @@ def score(P, F, lat, lon):
 # Main
 # ---------------------------------------------------------------------------
 
-def apply_model(model_file, folder, out_file, workers=0):
-    """Applies the model to every file in the folder and saves the table."""
+def apply_model(model_file, folder, out_file, workers=0, ignore=(), every=1):
+    """Applies the model to every file in the folder and saves the table.
+
+    ignore lists quality rules to skip (depth, valid, bottom, floor, stage3);
+    every = N judges every Nth ping of each file.
+    """
     t0 = time.time()
     P = load_model(model_file)
     want, need2, need3 = model_needs(P)
@@ -256,25 +275,45 @@ def apply_model(model_file, folder, out_file, workers=0):
     if not files:
         raise FileNotFoundError(f"no .mat files in {folder}")
     workers = workers or max(1, (os.cpu_count() or 2) - 1)
-    print(f"{len(files)} files, {workers} workers")
 
-    jobs = [(f, P["config"]["mode"], want, need2, need3, P["options"]) for f in files]
+    # split the work into blocks of pings, so long files use every core
+    jobs = []
+    for f in files:
+        try:
+            n = pings.read_variables(f, ["pingNumber"])["pingNumber"].size
+        except Exception as e:
+            print(f"  skipped {f.name}: {e}")
+            continue
+        chosen = list(range(0, n, every))
+        for k in range(0, len(chosen), BLOCK):
+            jobs.append((f, chosen[k:k + BLOCK], P["config"]["mode"], want, need2, need3, P["options"]))
+    n_pings = sum(len(j[1]) for j in jobs)
+    print(f"{len(files)} files, {n_pings} pings to judge" + (f" (every {every}th)" if every > 1 else "")
+          + f", {workers} workers")
+
     results = []
     ctx = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(min(workers, len(jobs)), mp_context=ctx, initializer=worker_start) as ex:
-        for k, r in enumerate(ex.map(process_file, jobs, chunksize=1), 1):
+        for k, r in enumerate(ex.map(process_pings, jobs, chunksize=1), 1):
             if r["error"]:
                 print(f"  skipped {r['file']}: {r['error']}")
             else:
                 results.append(r)
-            if k % 20 == 0 or k == len(jobs):
-                print(f"  {k}/{len(jobs)} files ({(time.time() - t0) / 60:.1f} min)")
+            if k % max(1, len(jobs) // 20) == 0 or k == len(jobs):
+                print(f"  {k}/{len(jobs)} blocks ({(time.time() - t0) / 60:.1f} min)")
     if not results:
         raise RuntimeError("no file could be read")
 
     info = pd.concat([r["info"] for r in results], ignore_index=True)
     F = np.nan_to_num(np.vstack([r["F"] for r in results]), nan=0.0, posinf=0.0, neginf=0.0)
-    ok = passes_qc(info, P["qc"], need2, need3)
+    fail = quality_rules(info, P["qc"], need2, need3)
+    ok = np.ones(len(info), bool)
+    print("quality control (a ping can fail more than one rule):")
+    for rule, bad in fail.items():
+        skipped = rule in ignore
+        print(f"  {RULES[rule]}: {int(bad.sum())} pings" + ("  (rule ignored)" if skipped else ""))
+        if not skipped:
+            ok &= ~bad
     if not ok.any():
         raise RuntimeError("no ping passed the model's quality control")
     s = score(P, F[ok], info.lat.values[ok], info.lon.values[ok])
@@ -295,5 +334,8 @@ if __name__ == "__main__":
     ap.add_argument("folder", help="folder with the ping .mat files")
     ap.add_argument("output", help="output .csv file")
     ap.add_argument("--workers", type=int, default=0, help="parallel workers (default: all cores but one)")
+    ap.add_argument("--ignore", nargs="+", default=[], choices=sorted(RULES),
+                    help="quality rules to skip, for example --ignore depth valid")
+    ap.add_argument("--every", type=int, default=1, help="judge every Nth ping of each file (default 1 = all)")
     a = ap.parse_args()
-    apply_model(a.model, a.folder, a.output, a.workers)
+    apply_model(a.model, a.folder, a.output, a.workers, a.ignore, a.every)

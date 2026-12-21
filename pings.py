@@ -1,17 +1,30 @@
 """
 pings.py
 
-Reads ping .mat files (sonar2mat or kmall2mat layout, MATLAB v7 or v7.3) and
-turns one ping into the images the features are computed from. Used by
-apply_model.py.
+Reads ping .mat files and turns one ping into the images the features are
+computed from. Used by apply_model.py. Two layouts are read:
 
-Variables read from each file (units in brackets):
+    full     sonar2mat files and wc-plumestats-detect training files
+             (MATLAB v7 or v7.3)
+    compact  files made by kmwcd2mat.py or convert_kmwcd_folder.m; each
+             ping is rebuilt the way load_wc.m does it
+
+Variables read from a full file (units in brackets):
     amplitude   [sample, beam, ping]  echo strength
     X, Y        [sample, beam, ping]  across-track and vertical position [m]
-    DRy         [ping, beam] or [1, beam, ping]  depth of the seafloor
-                detection of each beam [m]
+    DRy         [ping, beam] or [1, beam, ping]  vertical position of the
+                seafloor detection of each beam [m]
     pingNumber  [ping]  sonar ping counter
     Lat, Lon    [ping]  position [decimal degrees], optional
+
+Variables read from a compact file:
+    amp, theta, startSample, numSamples, DR, sampleInterval, pingNumber,
+    Lat, Lon (see kmwcd2mat.py)
+
+One ping, as returned by get_ping (units in brackets):
+    amp     [sample, beam]  echo strength, 0.5 dB steps, NaN where no sample
+    X, Y    [sample, beam]  across-track and vertical position [m]
+    dry     [beam]  vertical position of the seafloor detection [m], NaN if none
 
 Images made from one ping:
     stage 1  the raw ping [sample, beam]
@@ -30,7 +43,8 @@ import scipy.io
 from scipy.interpolate import LinearNDInterpolator
 from scipy.spatial import QhullError
 
-REQUIRED = ["amplitude", "X", "Y", "DRy", "pingNumber"]
+FULL = ["amplitude", "X", "Y", "DRy", "pingNumber"]
+COMPACT = ["amp", "theta", "startSample", "numSamples", "DR", "sampleInterval", "pingNumber"]
 OPTIONAL = ["Lat", "Lon"]
 
 
@@ -41,13 +55,11 @@ OPTIONAL = ["Lat", "Lon"]
 def list_files(folder):
     """Lists the .mat files in a folder and its subfolders."""
     files = sorted(Path(folder).rglob("*.mat"))
-    return [f for f in files if not f.name.startswith("._")]  # hidden mac copies
+    return [f for f in files if not f.name.startswith("._") and not f.stem.endswith("_partial")]
 
 
-def read_file(path):
-    """Reads the variables of one file, in MATLAB's array layout."""
-    path = Path(path)
-    names = REQUIRED + OPTIONAL
+def read_variables(path, names):
+    """Reads the named variables that are in the file, in MATLAB's layout."""
     out = {}
     if h5py.is_hdf5(path):
         with h5py.File(path, "r") as f:
@@ -60,22 +72,71 @@ def read_file(path):
         for n in names:
             if n in m:
                 out[n] = m[n]
-
-    missing = [n for n in REQUIRED if n not in out]
-    if missing:
-        raise KeyError(f"missing {', '.join(missing)}")
-    for n in ("pingNumber", "Lat", "Lon"):
-        if n in out:
-            out[n] = np.asarray(out[n], float).ravel()
-    for n in ("amplitude", "X", "Y"):
-        a = np.asarray(out[n])
-        out[n] = a[:, :, None] if a.ndim == 2 else a  # a file with one ping
     return out
 
 
-def bottom_row(DRy, c, n_beams):
-    """Returns the seafloor depth of each beam of ping c, gaps filled, and the
-    share of beams with a real detection."""
+def read_file(path):
+    """Reads one file of either layout. Returns a dict with its layout,
+    number of pings, ping numbers and positions."""
+    path = Path(path)
+    d = read_variables(path, sorted(set(FULL + COMPACT + OPTIONAL)))
+    if all(n in d for n in COMPACT):
+        d["layout"] = "compact"
+        d["n_pings"] = d["amp"].shape[2] if d["amp"].ndim == 3 else 1
+        if d["amp"].ndim == 2:
+            d["amp"] = d["amp"][:, :, None]
+    elif all(n in d for n in FULL):
+        d["layout"] = "full"
+        for n in ("amplitude", "X", "Y"):
+            a = np.asarray(d[n])
+            d[n] = a[:, :, None] if a.ndim == 2 else a  # a file with one ping
+        d["n_pings"] = d["amplitude"].shape[2]
+        if not d["X"].shape == d["Y"].shape == d["amplitude"].shape:
+            raise ValueError("array sizes do not match")
+    else:
+        missing = [n for n in FULL if n not in d]
+        raise KeyError(f"missing {', '.join(missing)}")
+    for n in ("pingNumber", "Lat", "Lon", "sampleInterval"):
+        if n in d:
+            d[n] = np.asarray(d[n], float).ravel()
+    if d["pingNumber"].size != d["n_pings"]:
+        raise ValueError("pingNumber does not match the number of pings")
+    return d
+
+
+def get_ping(d, c):
+    """Returns ping c (from 0) of a file read by read_file: amp, X, Y, dry."""
+    if d["layout"] == "full":
+        return d["amplitude"][:, :, c].astype(float), np.asarray(d["X"][:, :, c], float), \
+            np.asarray(d["Y"][:, :, c], float), seafloor_row(d["DRy"], c, d["amplitude"].shape[1])
+
+    # compact: rebuild the ping as load_wc.m does
+    n_samp, n_beam = d["amp"].shape[:2]
+    theta0 = np.asarray(d["theta"][c], float)
+    start0 = np.asarray(d["startSample"][c], float)
+    count0 = np.asarray(d["numSamples"][c], int)
+    dr = d["sampleInterval"][c]
+    amp = np.full((n_samp, n_beam), np.nan)
+    rng = np.full((n_samp, n_beam), np.nan)
+    theta = np.full((n_samp, n_beam), np.nan)
+    ns = int(count0.max(initial=0))  # longest beam in this ping
+    k = np.arange(1, ns + 1)[:, None]
+    have = np.isfinite(theta0)  # beams in this ping
+    rng[:ns, have] = (start0[have][None, :] + k) * dr
+    theta[:ns, have] = theta0[have][None, :]
+    for j in np.flatnonzero(have):
+        amp[:count0[j], j] = d["amp"][:count0[j], j, c]
+    X = rng * np.sin(theta)
+    Y = rng * np.cos(theta)
+    DR = np.asarray(d["DR"][c], float)
+    ok = DR > 0
+    dry = np.full(n_beam, np.nan)
+    dry[ok] = -(start0[ok] + DR[ok]) * dr * np.cos(theta0[ok])  # same sign as the old sonar2mat files
+    return amp, X, Y, dry
+
+
+def seafloor_row(DRy, c, n_beams):
+    """Returns the seafloor detection of each beam of ping c from a full file."""
     DRy = np.asarray(DRy, float)
     row = np.full(n_beams, np.nan)
     if DRy.ndim == 3 and DRy.shape[2] > c:
@@ -87,7 +148,13 @@ def bottom_row(DRy, c, n_beams):
                 row[:] = v[c]
         elif DRy.shape[0] > c:
             row = DRy[c, :].copy()
+    return row
 
+
+def bottom_row(row):
+    """Returns the seafloor depth of each beam with gaps filled, and the
+    share of beams with a real detection."""
+    row = np.asarray(row, float).copy()
     frac = float(np.mean(np.isfinite(row) & (np.abs(row) > 0)))
     bad = ~np.isfinite(row)
     if bad.all():

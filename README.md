@@ -48,10 +48,33 @@ computes: stage 1 (101 of 108 features), stage 2 (104 of 108 features), stage 3 
 skips: alongbeam heights
 ```
 
+### Options
+
+| Option | What it does |
+|---|---|
+| `--workers 4` | number of parallel workers (default: all processor cores but one) |
+| `--ignore depth valid` | skips quality rules, so the detector also judges pings unlike its training data (see Output) |
+| `--every 10` | judges every 10th ping of each file, for a faster first look at a large survey |
+
+## Converting Sentry AUV data
+
+`kmwcd2mat.py` turns Kongsberg `.kmwcd` files and a Sentry `nav_injector`
+`.csv` file into compact `.mat` files. It is a Python version of
+`convert_kmwcd_folder.m` and writes the same files, so `load_wc.m` can open
+them too; no MATLAB or Octave is needed.
+
+```
+python kmwcd2mat.py RAW_FOLDER NAV.csv OUT_FOLDER
+```
+
+Files already in the output folder are skipped, so a stopped run can be
+started again. `apply_model.py` reads these compact files directly and
+rebuilds each ping the way `load_wc.m` does.
+
 ## Input files
 
-The same layout as `sonar2mat` files, or `.kmall` / `.kmwcd` files converted
-with [kmall2mat](https://github.com/RamonKalski/kmall2mat):
+Either compact files made by `kmwcd2mat.py`, or files in the `sonar2mat`
+layout:
 
 | Variable | Size | Description |
 |---|---|---|
@@ -75,17 +98,30 @@ A `.csv` file with one row per judged ping:
 | `plume` | 1 = gas plume, 0 = no gas plume |
 
 Pings that fail the detector's quality control are not judged and are left
-out of the table; their number is printed at the end. With the detector of
-run run_py1 these are pings with: seafloor shallower than 130 m, seafloor
-detections on fewer than 80% of the beams, less than half of the window above
-the seafloor holding data, more than half of the window at the lowest
-recorded value, or too little spread to remove the background.
+out of the table; the number failing each rule is printed. With the detector
+of run run_py1 the rules are:
+
+| Rule | Fails when |
+|---|---|
+| `depth` | seafloor shallower than 130 m |
+| `valid` | less than half of the window above the seafloor holds data |
+| `bottom` | seafloor detections on fewer than 80% of the beams |
+| `floor` | more than half of the window at the lowest recorded value |
+| `stage3` | too little spread to remove the background |
+
+Sentry AUV data fails `depth` and `valid` for every ping: the sonar flies
+about 25 m above the seafloor, so the "depth" it sees is about 25 m and only
+about a sixth of the 100 m window holds data. Use `--ignore depth valid` to
+judge those pings anyway. The detector was trained on ship data from a 30 kHz
+EM302; AUV data from an EM2040 differs in frequency, range and echo levels,
+so this is a test of how the detector does on truly new data.
 
 ## Files
 
 | File | Contents |
 |---|---|
 | `apply_model.py` | reads the detector, works out what it needs, processes the files and writes the table |
+| `kmwcd2mat.py` | converts Sentry `.kmwcd` files and nav to compact `.mat` files |
 | `pings.py` | reads the `.mat` files; height above the seafloor; background removal |
 | `features.py` | the 108 features, or only the ones a detector needs |
 | `models.py` | scores pings with the detector |
@@ -101,8 +137,10 @@ recorded value, or too little spread to remove the background.
   as neighbors, so run a whole survey area at once.
 - Open only detector files you trust: a `.pkl` file can run code when it is
   loaded.
-- Speed: with the detector of run run_py1, about 0.6 s per ping on one
-  processor core, most of it for the height remapping.
+- Speed: with the detector of run run_py1, about 0.6 s per ping of ship
+  data and about 5.5 s per ping of Sentry EM2040 data on one processor core,
+  most of it for the height remapping. Use `--every` for a first look at a
+  large survey.
 
 ## License
 
