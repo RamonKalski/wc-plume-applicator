@@ -6,6 +6,6 @@ authors:
     given-names: Ramon
 type: software
 license: MIT
-version: 1.0.0
+version: 0.1.0-alpha
 date-released: 2026-12-21
 repository-code: "https://github.com/RamonKalski/wc-plume-applicator"

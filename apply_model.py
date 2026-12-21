@@ -60,7 +60,7 @@ import features
 import models
 import pings
 
-VERSION = "1.0.0"
+VERSION = "0.1.0-alpha"
 N = features.N_FEATURES
 BLOCK = 40  # pings per block of work
 
